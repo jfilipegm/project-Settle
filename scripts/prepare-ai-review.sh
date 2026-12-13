@@ -156,9 +156,13 @@ STAGING_TOKEN=""
 STAGING_ROOT=""
 STAGING_PIN_DIR=""
 STAGING_DONE=0
+OUTGOING_DIR=""
 cleanup() {
   if [[ -n "$STAGING_ROOT" ]] && (( ! STAGING_DONE )); then
     rm -rf -- "$STAGING_ROOT" "$STAGING_PIN_DIR"
+  fi
+  if [[ -n "$OUTGOING_DIR" ]]; then
+    rm -rf -- "$OUTGOING_DIR"
   fi
   if ((${#UNTRACKED_FILES[@]} > 0)); then
     git --literal-pathspecs reset -- "${UNTRACKED_FILES[@]}" > /dev/null 2>&1 || true
@@ -206,6 +210,19 @@ if [[ "$STAGE" == "plan" ]]; then
   ARCHIVE_ROOT="$STAGING_ROOT"
 fi
 FILES_DIR="$BUNDLE_DIR/files"
+
+# --- workflow-2.12.0 (D-Changes): the implementation stages keep the outgoing
+# current/MANIFEST.md in a temporary copy, before current/ is rewritten, so
+# CHANGES_SINCE_REVIEW.md can name the previous round's review_content_id. The
+# plan stage reads the live current/ and .pin directly (they are untouched until
+# promotion).
+OUTGOING_DIR=""
+if [[ ( "$STAGE" == "implementation" || "$STAGE" == "post-fix" ) && -n "$WORK_ITEM_ID" ]]; then
+  OUTGOING_DIR=$(mktemp -d)
+  if [[ -f "$BUNDLE_DIR/MANIFEST.md" && ! -L "$BUNDLE_DIR/MANIFEST.md" ]]; then
+    cp -- "$BUNDLE_DIR/MANIFEST.md" "$OUTGOING_DIR/MANIFEST.md"
+  fi
+fi
 mkdir -p "$FILES_DIR"
 
 # --- generator-side stage-document binding (WFR-67, WF8c item (h) part 2):
@@ -220,6 +237,44 @@ if [[ "$STAGE" == "plan" ]]; then
   python3 "$REPO_ROOT/scripts/workflow_fingerprint.py" "$BASE_SHA" \
     --work-item-id "$WORK_ITEM_ID" --derive-plan-stage-document --staging-token "$STAGING_TOKEN"
 fi
+
+# --- BEGIN early checkpoint-anchor check (workflow-2.11.0, D-Check/D-Where 2)
+# Since workflow-2.13.0 (D-Sweep) the governing-version sweep runs in this same
+# block, second, so a plan without anchors is refused for that cause first.
+# Checks the PINNED plan and registry bytes just captured -- exactly the bytes
+# PLAN.md and review_content_id describe -- so an edit between a worktree
+# check and the pin cannot slip a plan without checkpoint anchors into review.
+# A refusal exits 1 through `cleanup`: the staging area and staging pin are
+# removed, the previous current/, archive and .pin are untouched, nothing is
+# marked REJECTED and no state is written. `python3 -B` keeps __pycache__ out
+# of the repository (an untracked file would change the next bundle_id). The
+# governing version is read inside the function, never named here.
+if [[ "$STAGE" == "plan" ]]; then
+  PYTHONPATH="$REPO_ROOT/scripts:${PYTHONPATH:-}" python3 -B - "$REPO_ROOT" "$WORK_ITEM_ID" "$STAGING_PIN_DIR" <<'PYEOF'
+import sys
+from pathlib import Path
+import workflow_state as state
+
+repo_root, work_item_id = Path(sys.argv[1]), sys.argv[2]
+try:
+    state.assert_plan_checkpoint_anchors(
+        repo_root, work_item_id, pin_dir=repo_root / sys.argv[3],
+        allow_bound_regeneration=True,
+    )
+    state.assert_plan_governing_version_sweep(
+        repo_root, work_item_id, pin_dir=repo_root / sys.argv[3],
+        allow_bound_regeneration=True,
+    )
+    state.assert_plan_artifact_declaration_coverage(
+        repo_root, work_item_id, pin_dir=repo_root / sys.argv[3],
+        allow_bound_regeneration=True,
+    )
+except state._PLAN_EARLY_CHECK_ERRORS as exc:
+    print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+fi
+# --- END early checkpoint-anchor check
 
 # --- round-identity preflight (GPT-R42-001, GPT-R43-001, GPT-R43-003): run
 # before any other write below, never after (GPT-R43-003 -- `current/` is
@@ -465,6 +520,60 @@ fi
 DIFF_FILE="$BUNDLE_DIR/DIFF.patch"
 git diff "$BASE_SHA" -- . > "$DIFF_FILE"
 
+# --- copy containment (workflow-2.29.18): a review bundle is sent to
+# reviewers outside this machine, so files/ only ever holds bytes of files
+# that live inside this repository, outside its .git directory, and that Git
+# tracks. The helpers below are the checks the two copy loops share; a path
+# that fails one is skipped with a warning naming the rule, never copied.
+
+# True when $1 (a repository-relative path) or one of its parent
+# directories is a symlink in the working tree.
+path_has_symlink_component() {
+  local rest=$1 prefix=""
+  while [[ "$rest" == */* ]]; do
+    prefix+="${rest%%/*}"
+    rest=${rest#*/}
+    [[ -L "$prefix" ]] && return 0
+    prefix+="/"
+  done
+  [[ -L "$prefix$rest" ]]
+}
+
+# Prints the repository-relative real path of $1 (every symlink followed,
+# from the repository root). Fails, printing the rule it broke instead, when
+# that real path lies outside the repository root or inside a .git directory.
+resolve_inside_repository() {
+  python3 -I -c '
+import os
+import sys
+
+root = os.path.realpath(sys.argv[1])
+rel = os.path.relpath(os.path.realpath(os.path.join(root, sys.argv[2])), root)
+if rel in (os.curdir, os.pardir) or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+    sys.stdout.write("its real path lies outside the repository")
+    sys.exit(1)
+if ".git" in rel.split(os.sep):
+    sys.stdout.write("its real path lies inside .git")
+    sys.exit(1)
+sys.stdout.write(rel)
+' "$REPO_ROOT" "$1"
+}
+
+# True when Git's index lists exactly the path $1 (a literal pathspec, so a
+# glob character names itself). With "tracked-only", one of this run's own
+# intent-to-add entries (an untracked file, marked above) does not count.
+git_lists_path() {
+  local listed untracked
+  IFS= read -r -d '' listed < <(git --literal-pathspecs ls-files -z -- "$1" < /dev/null) || return 1
+  [[ "$listed" == "$1" ]] || return 1
+  if [[ "${2:-}" == "tracked-only" ]] && ((${#UNTRACKED_FILES[@]} > 0)); then
+    for untracked in "${UNTRACKED_FILES[@]}"; do
+      [[ "$untracked" == "$1" ]] && return 1
+    done
+  fi
+  return 0
+}
+
 # --- generated: files/ (final copies of changed files, excluding deletions) ---
 rm -rf "$FILES_DIR"
 mkdir -p "$FILES_DIR"
@@ -492,6 +601,23 @@ while IFS= read -r -d '' status && IFS= read -r -d '' path; do
   case "$path" in
     .ai-review/source/*) continue ;;
   esac
+  # A tracked symlink (or a path under a symlinked directory) is copied by
+  # content, as before, only when it resolves to a file Git lists inside the
+  # repository; `[[ -f ]]` and `cp` follow symlinks, so one pointing outside
+  # the repository would otherwise copy that outside file into the bundle
+  # (workflow-2.29.18). files/ never holds a symlink itself: bundle_id
+  # refuses one. A path that resolves to no regular file is skipped below,
+  # silently, as before.
+  if [[ -f "$path" ]] && path_has_symlink_component "$path"; then
+    if ! real_rel=$(resolve_inside_repository "$path"); then
+      echo "warning: skipping changed path ($real_rel): $path" >&2
+      continue
+    fi
+    if ! git_lists_path "$real_rel"; then
+      echo "warning: skipping changed path (it resolves to a path Git does not track): $path" >&2
+      continue
+    fi
+  fi
   if [[ -f "$path" ]]; then
     mkdir -p "$FILES_DIR/$(dirname -- "$path")"
     cp -- "$path" "$FILES_DIR/$path"
@@ -529,12 +655,47 @@ if [[ -s "$CONTEXT_FILES_LIST" ]]; then
         continue
         ;;
     esac
-    if [[ -f "$ctx_path" ]]; then
-      mkdir -p "$FILES_DIR/$(dirname -- "$ctx_path")"
-      cp -- "$ctx_path" "$FILES_DIR/$ctx_path"
-    else
-      echo "warning: context file listed but not found: $ctx_path" >&2
+    # Containment (workflow-2.29.18): CONTEXT_FILES.txt is written by an
+    # author or an agent, so a listed path is copied only when it is a
+    # normalized repository-relative path outside any .git directory, names a
+    # regular file (not a symlink) that Git tracks, and its real path lies
+    # inside the repository. Anything else is skipped with a warning naming
+    # the rule it broke -- never copied, and never a path that would make the
+    # copy write outside files/.
+    ctx_refusal=""
+    case "$ctx_path" in
+      /*) ctx_refusal="an absolute path" ;;
+      "~"*) ctx_refusal="a path starting with ~" ;;
+    esac
+    if [[ -z "$ctx_refusal" ]]; then
+      case "/$ctx_path/" in
+        */../*) ctx_refusal="a .. path component" ;;
+        */.git/*) ctx_refusal="inside .git" ;;
+        */./* | *//*) ctx_refusal="not a normalized repository-relative path" ;;
+      esac
     fi
+    if [[ -n "$ctx_refusal" ]]; then
+      echo "warning: skipping context file in CONTEXT_FILES.txt ($ctx_refusal): $ctx_path" >&2
+      continue
+    fi
+    if [[ -L "$ctx_path" ]]; then
+      echo "warning: skipping context file in CONTEXT_FILES.txt (a symlink): $ctx_path" >&2
+      continue
+    fi
+    if [[ ! -f "$ctx_path" ]]; then
+      echo "warning: context file listed but not found: $ctx_path" >&2
+      continue
+    fi
+    if ! git_lists_path "$ctx_path" tracked-only; then
+      echo "warning: skipping context file in CONTEXT_FILES.txt (not a file Git tracks): $ctx_path" >&2
+      continue
+    fi
+    if ! ctx_refusal=$(resolve_inside_repository "$ctx_path"); then
+      echo "warning: skipping context file in CONTEXT_FILES.txt ($ctx_refusal): $ctx_path" >&2
+      continue
+    fi
+    mkdir -p "$FILES_DIR/$(dirname -- "$ctx_path")"
+    cp -P -- "$ctx_path" "$FILES_DIR/$ctx_path"
   done < "$CONTEXT_FILES_LIST"
 fi
 
@@ -705,6 +866,59 @@ else:
 PYEOF
 fi
 
+# --- generated: CHANGES_SINCE_REVIEW.md (workflow-2.12.0, D-Changes) ---
+# What changed since the last reviewed bundle and what that round found, for a
+# reviewer who reviews only the changes. A sibling of current/ like
+# AMENDMENT_DIFF.patch, outside bundle_id and review_content_id; written after
+# --write-manifest so it can name this bundle's own review_content_id. Plan
+# stage: the outgoing current/ and .pin against the staging pin, into the
+# staging area (--finalize-bundle renames it next to current/ or removes the
+# live copy). Implementation stages: the previous round's reviewed head against
+# the working tree, next to current/. A same-content republication (the
+# implementation_revision the outgoing manifest recorded is unchanged) leaves
+# the file alone. The writer never fails a generation: on any error it deletes
+# the file, prints one warning and returns.
+if [[ "$STAGE" == "plan" ]]; then
+  PYTHONPATH="$REPO_ROOT/scripts:${PYTHONPATH:-}" python3 -B - \
+      "$REPO_ROOT" "$WORK_ITEM_ID" "$ARCHIVE_ROOT/CHANGES_SINCE_REVIEW.md" "$ROOT_DIR/current" \
+      "$ROOT_DIR/.pin" "$STAGING_PIN_DIR" <<'PYEOF'
+import sys
+from pathlib import Path
+
+import workflow_fingerprint as fingerprint
+
+repo_root, work_item_id = Path(sys.argv[1]), sys.argv[2]
+fingerprint.write_changes_since_review(
+    repo_root, work_item_id, "plan", Path(sys.argv[3]),
+    outgoing_bundle_dir=Path(sys.argv[4]), outgoing_pin_dir=Path(sys.argv[5]),
+    staging_pin_dir=Path(sys.argv[6]),
+)
+PYEOF
+elif [[ ( "$STAGE" == "implementation" || "$STAGE" == "post-fix" ) && -n "$WORK_ITEM_ID" && "$MANIFEST_WRITTEN" == 1 ]]; then
+  PYTHONPATH="$REPO_ROOT/scripts:${PYTHONPATH:-}" python3 -B - \
+      "$REPO_ROOT" "$WORK_ITEM_ID" "$ROOT_DIR/CHANGES_SINCE_REVIEW.md" "$OUTGOING_DIR" "$BUNDLE_DIR/MANIFEST.md" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+import workflow_fingerprint as fingerprint
+
+repo_root, work_item_id = Path(sys.argv[1]), sys.argv[2]
+out_path, outgoing_dir, new_manifest = Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5])
+revision_re = re.compile(r"^implementation_revision: ([0-9]+)$", re.MULTILINE)
+stage_re = re.compile(r"^stage: implementation$", re.MULTILINE)
+old_manifest = outgoing_dir / "MANIFEST.md"
+old_text = old_manifest.read_text(errors="replace") if old_manifest.is_file() else ""
+new_text = new_manifest.read_text(errors="replace") if new_manifest.is_file() else ""
+old_rev, new_rev = revision_re.search(old_text), revision_re.search(new_text)
+if stage_re.search(old_text) and old_rev and new_rev and old_rev.group(1) == new_rev.group(1):
+    sys.exit(0)  # same-content republication or idempotent regeneration: leave the file alone
+fingerprint.write_changes_since_review(
+    repo_root, work_item_id, "implementation", out_path, outgoing_bundle_dir=outgoing_dir,
+)
+PYEOF
+fi
+
 # --- archive ---
 # Item 318 (WF8c scope clause (j), OPUS-R102-011): write to a temp file
 # first, then rename onto the real archive path -- an interrupted or
@@ -735,7 +949,7 @@ fi
 # plan-stage amendment only; an implementation or post-fix archive built
 # after the amendment resolved must never carry the stale plan-stage copy
 # still sitting next to current/.
-tar -czf "$ARCHIVE_TMP" -C "$ARCHIVE_ROOT" $([[ "$STAGE" == "plan" ]] && cd "$ARCHIVE_ROOT" && [ -f AMENDMENT_DIFF.patch ] && echo AMENDMENT_DIFF.patch) current
+tar -czf "$ARCHIVE_TMP" -C "$ARCHIVE_ROOT" $([[ "$STAGE" == "plan" ]] && cd "$ARCHIVE_ROOT" && [ -f AMENDMENT_DIFF.patch ] && echo AMENDMENT_DIFF.patch) $([[ -f "$ARCHIVE_ROOT/CHANGES_SINCE_REVIEW.md" && ( "$STAGE" == "plan" || -n "$WORK_ITEM_ID" ) ]] && grep -q "^stage: $([[ "$STAGE" == "plan" ]] && echo plan || echo implementation)$" "$ARCHIVE_ROOT/CHANGES_SINCE_REVIEW.md" && echo CHANGES_SINCE_REVIEW.md) current
 mv -f "$ARCHIVE_TMP" "$ARCHIVE"
 
 # --- closing check (D-Fingerprint-Generalization, GPT-R30-001/003; WFR-67

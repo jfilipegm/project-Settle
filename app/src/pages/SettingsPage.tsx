@@ -1,4 +1,5 @@
 import { useRegion } from '../app/region.ts'
+import { appVersion } from '../app/version.ts'
 import { useTheme, type ThemeMode } from '../app/theme.ts'
 import { useLanguage, type LanguageSetting } from '../i18n/language.ts'
 import {
@@ -7,7 +8,7 @@ import {
   SUPPORTED_LOCALES,
   type MoneyCurrency,
   type MoneyLocale,
-} from '../lib/money.ts'
+} from '../../../shared/src/money.ts'
 import { Amount } from '../ui/Amount.tsx'
 import { Card } from '../ui/Card.tsx'
 import { SelectField } from '../ui/Field.tsx'
@@ -118,6 +119,14 @@ export function SettingsPage() {
           </a>
         </p>
         <p className={styles.hint}>{t('settings.about.hint')}</p>
+      </Card>
+
+      <Card title={t('settings.about.heading')}>
+        <p>
+          {t('settings.about.version')}{' '}
+          <span data-testid="app-version">{appVersion()}</span>
+        </p>
+        <p className={styles.hint}>{t('settings.about.versionHint')}</p>
       </Card>
     </div>
   )

@@ -6,7 +6,6 @@ import {
 import { useCallback, useId, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { useRegion } from '../../app/region.ts'
-import { listExpenses } from '../../data/repository.ts'
 import { monthlyTotals } from '../../features/household/charts.ts'
 import {
   ExpenseColumns,
@@ -19,7 +18,7 @@ import {
 } from '../../features/household/components/MonthCharts.tsx'
 import { dateLocale, formatMonth } from '../../features/household/format.ts'
 import { useLedger, useLoaded } from '../../features/household/householdData.ts'
-import { activeMembers, isoDate } from '../../features/household/model.ts'
+import { activeMembers, isoDate } from '../../../../shared/src/household.ts'
 import {
   categoryTotals,
   inMonth,
@@ -30,7 +29,7 @@ import {
   totalOf,
 } from '../../features/household/totals.ts'
 import { useLanguage } from '../../i18n/language.ts'
-import { formatAmount } from '../../lib/money.ts'
+import { formatAmount } from '../../../../shared/src/money.ts'
 import { Button } from '../../ui/Button.tsx'
 import { Card } from '../../ui/Card.tsx'
 import { Dialog } from '../../ui/Dialog.tsx'
@@ -38,6 +37,7 @@ import { Icon } from '../../ui/Icon.tsx'
 import { BalancesCard } from './BalancesCard.tsx'
 import { useHouseholdContext } from './householdContext.ts'
 import styles from './households.module.css'
+import type { LedgerStore } from '../../data/ledgerStore.ts'
 
 const LATEST = 6
 
@@ -61,7 +61,10 @@ export function OverviewPage() {
   const locale = dateLocale(language, region.locale)
   const base = `/households/${household.id}`
   const loaded = useLoaded(
-    useCallback((db) => listExpenses(db, household.id), [household.id]),
+    useCallback(
+      (store: LedgerStore) => store.listExpenses(household.id),
+      [household.id],
+    ),
   )
   const ledger = useLedger(household.id, members, unreadableMembers)
   const active = activeMembers(members, today)

@@ -3,6 +3,7 @@
  * ("Parsing rules (D11, specified)"). It takes lines of text with a
  * confidence each, from OCR or a PDF text layer, and never throws.
  */
+import { repairLineText, trimNoiseTail } from './lineRepair.ts'
 import {
   cents,
   multiplyRatio,
@@ -14,8 +15,8 @@ import {
   type Cents,
   type MoneyCurrency,
   type Ratio,
-} from '../../../lib/money.ts'
-import { toBillRatio } from '../../split/model.ts'
+} from '../../../../../shared/src/money.ts'
+import { toBillRatio } from '../../../../../shared/src/bill.ts'
 import { isValidNif } from '../fiscalQr.ts'
 import type {
   ItemsEnd,
@@ -231,7 +232,7 @@ function splitWords(text: string): string[] {
 }
 
 function analyse(text: string, confidence: number): Line {
-  const tokens = tokenizeLine(text)
+  const tokens = tokenizeLine(repairLineText(text))
   const words: string[] = []
   const desc: string[] = []
   for (const token of tokens) {
@@ -443,7 +444,15 @@ function mergeQuantityLines(lines: readonly Line[]): Line[] {
       !previous.negative &&
       !isCategoryHeader(previous) &&
       !hasAnyKeyword(previous) &&
-      !(isUnitPriceOnly(line) && previous.endsInAmount)
+      !(isUnitPriceOnly(line) && previous.endsInAmount) &&
+      // A weighed line with a total of its own that differs from the price
+      // of the item before it isn't that item's detail: its name line wasn't
+      // read, so it stays a line of its own and the item keeps its price.
+      !(
+        line.endsInAmount &&
+        previous.endsInAmount &&
+        line.last !== previous.last
+      )
     ) {
       const name = previous.tokens
         .filter(
@@ -992,6 +1001,22 @@ function readQuantity(
         }
       }
     }
+    // Column layout, `Name P Q L` (the unit price before the quantity).
+    const after = tokens[priceAt + 1]
+    if (after?.kind === 'number' && priceAt + 1 < lastAt) {
+      const quantity = ratioOf(after.text)
+      if (
+        quantity !== undefined &&
+        multiplyRatio(price.value, quantity.numerator, quantity.denominator) ===
+          total
+      ) {
+        return {
+          quantity,
+          unitPrice: price.value,
+          used: [priceAt, priceAt + 1],
+        }
+      }
+    }
     // Quantity first, `Q Name P L`.
     const first = wholeQuantity(tokens[0])
     if (first !== undefined && multiplyRatio(price.value, first, 1) === total) {
@@ -1071,7 +1096,11 @@ function readItem(line: Line, hasQuantityColumn: boolean): ParsedItem {
   ) {
     nameTokens.shift()
   }
-  const name = nameTokens.join(' ').trim()
+  // Show-through text from the back of the paper reads as noise after the
+  // name; it's dropped, and the row is checked.
+  const nameKept = trimNoiseTail(nameTokens)
+  const trimmed = nameKept.length !== nameTokens.length
+  const name = nameKept.join(' ').trim()
 
   const item: ParsedItem = {
     name,
@@ -1082,6 +1111,7 @@ function readItem(line: Line, hasQuantityColumn: boolean): ParsedItem {
     needsCheck:
       line.confidence < 60 ||
       line.fixed ||
+      trimmed ||
       tokens.some((token) => isGarbledQuantity(token)),
   }
   const evidence = endEvidenceOf(line)
@@ -1258,12 +1288,23 @@ function parse(input: readonly TextLine[]): ParsedReceipt {
   )
 
   // Rules 3 and 4: classify each line in its region. R18: after an item, a
-  // tax-table header or a separator row ends the items too; R23 records
-  // which footer line ended them.
+  // tax-table header or a separator row ends the items too (but not a
+  // separator under a discount row); R23 records which footer line ended
+  // them.
   const classified: Classified[] = []
   let region: Region = 'header'
   let itemsEndedBy: ItemsEnd | undefined
   for (const line of lines) {
+    // A separator right under a discount row underlines that amount (Lidl's
+    // loyalty discount), with more items below it: it doesn't end the items.
+    if (
+      region === 'items' &&
+      isSeparator(line) &&
+      classified.at(-1)?.group === 'discount'
+    ) {
+      classified.push({ group: 'ignore', payment: false, line, region })
+      continue
+    }
     if (region === 'items' && (isTaxTableHeader(line) || isSeparator(line))) {
       region = 'after'
       itemsEndedBy = isSeparator(line) ? 'separator' : 'taxTableHeader'
@@ -1488,6 +1529,8 @@ function roleOf(entry: Classified, item: number | undefined): LineRole {
     return entry.region === 'items' ? 'item' : 'ignored'
   }
   if (entry.payment) return 'payment'
+  // A separator row is no part of an item, even right under one.
+  if (isSeparator(entry.line)) return 'ignored'
   // A total, tax, tip or discount line counts only with its amount (a
   // column header with a tax word is no tax line).
   if (

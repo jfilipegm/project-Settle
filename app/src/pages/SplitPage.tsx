@@ -15,7 +15,6 @@ import {
 } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
 import { writeHouseholdPointer } from '../data/pointer.ts'
-import { getExpense, listMembers } from '../data/repository.ts'
 import { SaveToHouseholdDialog } from '../features/household/components/SaveToHouseholdDialog.tsx'
 import {
   useHouseholdData,
@@ -27,7 +26,7 @@ import {
   isoDate,
   type Expense,
   type Member,
-} from '../features/household/model.ts'
+} from '../../../shared/src/household.ts'
 import { useRegion } from '../app/region.ts'
 import { useMediaQuery } from '../app/useMediaQuery.ts'
 import { ReceiptCheck } from '../features/receipt/components/ReceiptCheck.tsx'
@@ -52,7 +51,7 @@ import { PeopleSection } from '../features/split/components/PeopleSection.tsx'
 import { ResultSection } from '../features/split/components/ResultSection.tsx'
 import styles from '../features/split/components/split.module.css'
 import { newId } from '../features/split/billReducer.ts'
-import { displayName, type Bill } from '../features/split/model.ts'
+import { displayName, type Bill } from '../../../shared/src/bill.ts'
 import { computeSplit } from '../features/split/split.ts'
 import {
   defaultStep,
@@ -64,6 +63,7 @@ import { useT } from '../i18n/language.ts'
 import { Button } from '../ui/Button.tsx'
 import { Card } from '../ui/Card.tsx'
 import { Steps } from '../ui/Steps.tsx'
+import type { LedgerStore } from '../data/ledgerStore.ts'
 
 /** From this width, Who had what shows The split beside the items (S9). */
 const BESIDE = '(min-width: 1024px)'
@@ -95,7 +95,10 @@ export function SplitPage() {
 function ExpenseSplit({ expenseId }: { expenseId: string }) {
   const t = useT()
   const loaded = useLoaded(
-    useCallback((db: IDBDatabase) => getExpense(db, expenseId), [expenseId]),
+    useCallback(
+      (store: LedgerStore) => store.getExpense(expenseId),
+      [expenseId],
+    ),
   )
   if (loaded.state !== 'ready') return null
   const expense = loaded.value
@@ -128,7 +131,7 @@ function HouseholdSeeder({
   const { status } = useHouseholdData()
   const loaded = useLoaded(
     useCallback(
-      (db: IDBDatabase) => listMembers(db, householdId),
+      (store: LedgerStore) => store.listMembers(householdId),
       [householdId],
     ),
   )

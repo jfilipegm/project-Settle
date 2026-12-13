@@ -1110,6 +1110,61 @@ describe('parseReceiptText: each line’s role (M2.5 CP5, P15)', () => {
     ])
   })
 
+  it('keeps reading items after a separator that underlines a discount row', () => {
+    // Lidl prints a short underline under a loyalty discount's amount, with
+    // more items below it; the underline before the total still ends them.
+    expect(
+      roles(
+        'GRANOLA C/ CHOCO 3,49 A',
+        'Promoção Lidl Plus -0,80',
+        '------------',
+        'PEPINOS AGRIDOCE 1,49 A',
+        'LARANJA 1.5 KG 2,39 B',
+        '------------',
+        'Total 6,57',
+      ),
+    ).toEqual([
+      'GRANOLA C/ CHOCO 3,49 A | item | 0 | 349',
+      'Promoção Lidl Plus -0,80 | discount | 0 | -80',
+      '------------ | ignored | 0 | ',
+      'PEPINOS AGRIDOCE 1,49 A | item | 1 | 149',
+      'LARANJA 1.5 KG 2,39 B | item | 2 | 239',
+      '------------ | ignored |  | ',
+      'Total 6,57 | total |  | 657',
+    ])
+  })
+
+  it('keeps the price of an item above a weighed line whose name was not read', () => {
+    // The OCR can miss the name line ("Bananas") above `0,532 kg x 1,29 €/kg
+    // 0,69 A`: that line has its own total, so it must not replace the price
+    // of the item before it.
+    const receipt = parse(
+      'Leite Meio Gordo 0,89 A',
+      'Pão de Forma 1,79 A',
+      '0,532 kg x 1,29 €/kg 0,69 A',
+      'Queijo Flamengo 3,49 B',
+      'TOTAL A PAGAR 6,17',
+    )
+    expect(receipt.items.map((i) => [i.name, i.lineTotal])).toEqual([
+      ['Leite Meio Gordo', 89],
+      ['Pão de Forma', 179],
+      ['Queijo Flamengo', 349],
+    ])
+  })
+
+  it('still joins a weighed line to the name above it', () => {
+    const receipt = parse(
+      'Pão de Forma 1,79 A',
+      'Bananas',
+      '0,532 kg x 1,29 €/kg 0,69 A',
+      'TOTAL A PAGAR 2,48',
+    )
+    expect(receipt.items.map((i) => [i.name, i.lineTotal])).toEqual([
+      ['Pão de Forma', 179],
+      ['Bananas', 69],
+    ])
+  })
+
   it('reads a card slip after the total as payment and ignored lines', () => {
     expect(
       roles(

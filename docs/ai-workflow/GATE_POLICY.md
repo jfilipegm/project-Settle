@@ -106,7 +106,16 @@ enabled, a larger `reopen_on`.
 
 The adopted policy and the floor are verified by content and by the chain of
 their changes, never by a commit message, so they keep verifying after a squash
-merge. When that verification fails (a record that is not self-consistent, a
+merge. **An adoption must reach a protected line by a squash merge.** A branch
+merged with a merge commit brings the adoption in as the second parent's change,
+which the first-parent history does not record as an introduction on this line
+(the same shape as an update merge, `git merge main`, which must not count), so
+older versions of `GATE_POLICY.json` on the line keep counting and the gates can
+read stricter than adopted. `verify`'s `gate_policy` check warns with the cause
+(`adoption_merge` in `effective_policy`) when the effective policy is stricter
+than the adopted one; the evaluation itself is unchanged. The fix is to merge an
+adoption with a squash, or to run `/adopt-gate-policy` again on a branch and
+merge that branch with a squash. When that verification fails (a record that is not self-consistent, a
 removed or spliced adoption, a floor loosened outside an adoption) the
 effective policy is **all three gates human**, `source: provenance_failed`, and
 `verify`'s `gate_policy` check is `fail`, naming the field and the commit. The
@@ -157,9 +166,20 @@ trailer `Workflow-Gate-Satisfied-By: policy:<digest first 12>`.
    identity. A fact for an older head (an unpushed fix) or different content
    blocks;
 5. `no_standing_pr_objection`: the pull request is not `CHANGES_REQUESTED` and
-   its checks are not `failure`;
+   its checks are not `failure`. The checks are those of the latest run of each
+   check, once the earlier run had completed before it started (a re-run); a
+   repeated check whose order cannot be established, or whose runs overlap,
+   counts as its worst run, and an earlier run of a different event that
+   completed first, or of another job of the same workflow with the same
+   `name:`, is not told from a re-run;
 6. `ci_green` (when `require_ci`) and `pr_approved` (when
    `requires_pr_approved`).
+
+**Dispositions are not a policy requirement.** Under every policy, automatic
+or human, acceptance also refuses while a recorded Optional finding has no
+disposition (`workflow_state.assert_finding_dispositions_recorded`, called by
+`complete_work_item`); it is not listed above and `evaluate_gate` does not
+predict it. Record each in `docs/ai-workflow/registry/<id>-dispositions.json`.
 
 **Automatic acceptance needs an open pull request first.** Requirement 4 is
 always required, so open (and push) the pull request before the acceptance
@@ -334,6 +354,29 @@ Who is believed, stated plainly.
   it is recorded, can only trigger the Workflow's own query, and never decides
   a pull-request state, a reopening, completion or acceptance. It never
   satisfies `pr_fact_current`, `ci_green` or `pr_approved`.
+- **A pull-request review counts only when its author has write access**,
+  the same reviewers GitHub's review decision counts: the repository owner,
+  or a collaborator on a user-owned repository. The Workflow learns the
+  owner's type from a second fixed query, `gh repo view <owner>/<name> --json
+  isInOrganization`, run with the same `gh` and timeout; when it fails or
+  answers anything but that one key with `true` or `false`, the type is
+  unknown and only the owner's reviews count, and the fact is still stored. A
+  review the Workflow cannot attribute (no author, or an author association
+  other than those) does not count, and neither does any review of a pull
+  request listing 100 or more, the page cap of the reviews `gh pr list`
+  returns. A review that does not count never sets the fact's reviewed head,
+  review id or `findings`; the review decision stays as GitHub reports it.
+  Only the latest counted review whose state is the review decision sets the
+  reviewed head and the review id (and, for `CHANGES_REQUESTED`, the
+  `findings`). When no counted review carries the decision (it comes from
+  reviews that do not count, or it is `REVIEW_REQUIRED` or absent), both stay
+  null, whatever another counted review, a comment at the head included,
+  says: the pull request is then not approved at any head and no changes
+  request is a reopening cause, while a `CHANGES_REQUESTED` decision still
+  stands as an objection to acceptance. An orchestrator's reported fact
+  counts only the owner's reviews. The stored
+  fact records the owner-type query (`owner_argv`, `owner_type`,
+  `owner_raw_sha256`); a fact stored by an earlier release keeps validating.
 - **A gate that cannot decide blocks.** When `gh` is not installed or not
   authenticated (`forge_unavailable`), times out, prints something unexpected,
   names another repository, finds more than one open pull request, a full page

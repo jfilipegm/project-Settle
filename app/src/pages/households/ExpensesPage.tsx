@@ -2,14 +2,13 @@ import { IconPlus } from '@tabler/icons-react'
 import { useCallback, useMemo } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { useRegion } from '../../app/region.ts'
-import { listExpenses, listSettlements } from '../../data/repository.ts'
 import {
   ExpenseColumns,
   ExpenseRow,
 } from '../../features/household/components/ExpenseRow.tsx'
 import { dateLocale, formatMonth } from '../../features/household/format.ts'
 import { useLoaded } from '../../features/household/householdData.ts'
-import { CATEGORY_IDS, isCategoryId } from '../../features/household/model.ts'
+import { CATEGORY_IDS, isCategoryId } from '../../../../shared/src/household.ts'
 import { SettlementRow } from '../../features/household/components/SettlementRow.tsx'
 import {
   groupEntriesByMonth,
@@ -19,7 +18,7 @@ import {
   type HistoryEntry,
 } from '../../features/household/search.ts'
 import { totalOf } from '../../features/household/totals.ts'
-import { displayName } from '../../features/split/model.ts'
+import { displayName } from '../../../../shared/src/bill.ts'
 import { useLanguage } from '../../i18n/language.ts'
 import { Amount } from '../../ui/Amount.tsx'
 import { Card } from '../../ui/Card.tsx'
@@ -27,6 +26,7 @@ import { SelectField, TextField } from '../../ui/Field.tsx'
 import { Icon } from '../../ui/Icon.tsx'
 import { useHouseholdContext } from './householdContext.ts'
 import styles from './households.module.css'
+import type { LedgerStore } from '../../data/ledgerStore.ts'
 
 /**
  * A household's history (M4 plan, H12): every expense, newest first by
@@ -44,9 +44,9 @@ export function ExpensesPage() {
   const base = `/households/${household.id}`
   const loaded = useLoaded(
     useCallback(
-      async (db: IDBDatabase) => ({
-        expenses: await listExpenses(db, household.id),
-        settlements: await listSettlements(db, household.id),
+      async (store: LedgerStore) => ({
+        expenses: await store.listExpenses(household.id),
+        settlements: await store.listSettlements(household.id),
       }),
       [household.id],
     ),
